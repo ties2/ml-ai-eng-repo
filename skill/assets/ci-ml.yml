@@ -1,0 +1,79 @@
+# CI for ML — GitHub Actions template. Adapt names/paths; keep the stage order.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:        # manual retraining trigger
+  schedule:
+    - cron: "0 2 * * 1"     # weekly scheduled retraining (adjust/remove)
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev]"
+      - name: Lint + typecheck
+        run: |
+          ruff check src tests
+          mypy src
+      - name: Unit + contract tests
+        run: pytest tests/unit tests/contracts -q
+      - name: Pipeline smoke test (sampled data)
+        run: pytest tests/smoke -q
+
+  # For LLM/prompt changes: regression on the golden eval set.
+  evals:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev]"
+      - name: Run eval set
+        env:
+          # provider keys from repo secrets — never hardcoded
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: python -m <package>.evals.run --set evals/golden.jsonl --fail-below 0.85
+
+  build:
+    needs: [quality]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          push: ${{ github.ref == 'refs/heads/main' }}
+          tags: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan image
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ghcr.io/${{ github.repository }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+
+  # Deploy = GitOps: bump the image tag in the Helm values via PR to the
+  # deploy repo (ArgoCD converges), or `helm upgrade` directly for simpler setups.
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: [build]
+    runs-on: ubuntu-latest
+    environment: production        # approval gate lives here
+    steps:
+      - uses: actions/checkout@v4
+      - name: Helm upgrade (canary values first)
+        run: echo "helm upgrade svc deploy/helm/svc -f deploy/helm/svc/values-canary.yaml --set image.tag=${{ github.sha }}"

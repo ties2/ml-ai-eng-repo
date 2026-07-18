@@ -1,0 +1,35 @@
+# Production ML serving image — multi-stage, non-root, model pulled at
+# startup (image != model version; rollout stays cheap).
+# GPU variant: swap base for nvidia/cuda:<ver>-runtime-ubuntu22.04 + python.
+
+# ---- builder ---------------------------------------------------------------
+FROM python:3.12-slim AS builder
+WORKDIR /app
+ENV PIP_NO_CACHE_DIR=1
+COPY pyproject.toml ./
+# build wheels once; runtime stage stays free of compilers
+RUN pip wheel --wheel-dir /wheels .
+
+# ---- runtime ---------------------------------------------------------------
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MODEL_URI="models:/my-model@production"   # resolved by entrypoint at boot
+
+# non-root user
+RUN useradd --create-home --uid 10001 appuser
+WORKDIR /app
+
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir /wheels/* && rm -rf /wheels
+COPY src/ ./src/
+
+USER appuser
+EXPOSE 8000
+
+# readiness must only pass once the model is loaded and warm —
+# implement /health/ready to reflect model state, not just process liveness.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=60s \
+  CMD python -c "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health/ready')" || exit 1
+
+CMD ["uvicorn", "src.serve.app:app", "--host", "0.0.0.0", "--port", "8000"]
